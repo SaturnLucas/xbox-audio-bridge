@@ -195,7 +195,9 @@ class StreamClient(
                     val hex = bytes.take(24).joinToString("") { "%02x".format(it) }
                     log("[$label] bin ${bytes.size}B: $hex")
                 } else {
-                    log("[$label] txt: ${String(bytes).take(200)}")
+                    val text = String(bytes)
+                    log("[$label] txt: ${text.take(if (label == "message") 700 else 200)}")
+                    if (label == "message") onMessageChannel(dc, text)
                 }
             }
         })
@@ -211,15 +213,59 @@ class StreamClient(
             sendText(
                 dc,
                 JSONObject().put("type", "Handshake").put("version", "messageV1")
-                    .put("id", UUID.randomUUID().toString()).put("cv", "").toString()
+                    .put("id", "be0bfc6d-1e83-4c8a-90ed-fa8601c5a179").put("cv", "0").toString()
             )
         }
-        synchronized(openLabels) {
-            openLabels.add(label)
-            if (inputStarted || !openLabels.containsAll(listOf("control", "input", "message"))) return
-            inputStarted = true
+    }
+
+    /** Reage às mensagens do canal "message": HandshakeAck inicia input/config; desconexão do servidor encerra. */
+    private fun onMessageChannel(dc: DataChannel, text: String) {
+        val j = try { JSONObject(text) } catch (_: Exception) { return }
+        when (j.optString("type")) {
+            "HandshakeAck" -> {
+                synchronized(openLabels) {
+                    if (inputStarted) return
+                    inputStarted = true
+                }
+                log("Handshake de mensagens concluído")
+                startInput()
+                sendConfig(dc)
+            }
+            "TransactionStart", "Message" -> {
+                if (j.optString("target").endsWith("serverInitiatedDisconnect")) {
+                    sendText(
+                        dc,
+                        JSONObject().put("type", "TransactionComplete").put("content", "\"\"")
+                            .put("id", j.optString("id")).put("cv", "").toString()
+                    )
+                    val reason = try { JSONObject(j.optString("content")).optString("reason") } catch (_: Exception) { "" }
+                    log("O Xbox encerrou a sessão: $reason")
+                    if (!stopped) onEnded("O Xbox encerrou a sessão ($reason)")
+                }
+            }
         }
-        startInput()
+    }
+
+    private fun message(path: String, data: JSONObject): String =
+        JSONObject().put("type", "Message").put("content", data.toString())
+            .put("id", UUID.randomUUID().toString()).put("target", path).put("cv", "").toString()
+
+    /** Configuração que o cliente de referência manda depois do handshake. */
+    private fun sendConfig(dc: DataChannel) {
+        sendText(dc, message("/streaming/systemUi/configuration",
+            JSONObject().put("version", JSONArray().put(0).put(2).put(0)).put("systemUis", JSONArray())))
+        sendText(dc, message("/streaming/properties/clientappinstallidchanged",
+            JSONObject().put("clientAppInstallId", "c97d7ee0-73b2-4239-bf1d-9d805a338429")))
+        sendText(dc, message("/streaming/characteristics/orientationchanged", JSONObject().put("orientation", 0)))
+        sendText(dc, message("/streaming/characteristics/touchinputenabledchanged", JSONObject().put("touchInputEnabled", false)))
+        sendText(dc, message("/streaming/characteristics/clientdevicecapabilities", JSONObject()))
+        sendText(dc, message("/streaming/characteristics/dimensionschanged",
+            JSONObject().put("horizontal", 1920).put("vertical", 1080)
+                .put("preferredWidth", 1920).put("preferredHeight", 1080)
+                .put("safeAreaLeft", 0).put("safeAreaTop", 0)
+                .put("safeAreaRight", 1920).put("safeAreaBottom", 1080)
+                .put("supportsCustomResolution", true)))
+        log("Configuração do cliente enviada")
     }
 
     private fun channel(label: String): DataChannel? = channels.firstOrNull { it.label() == label }
