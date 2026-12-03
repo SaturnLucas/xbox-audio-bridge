@@ -48,6 +48,9 @@ class StreamClient(
     private val connected = CountDownLatch(1)
     private val channels = CopyOnWriteArrayList<DataChannel>()
     private var statsThread: Thread? = null
+    private var lastJd = 0.0
+    private var lastJe = 0.0
+    private var lastVideoBytes = 0.0
     private var inputThread: Thread? = null
     private val openLabels = HashSet<String>()
     private var inputStarted = false
@@ -60,7 +63,9 @@ class StreamClient(
         xhome.waitProvisioned(id, log)
 
         PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext).createInitializationOptions()
+            PeerConnectionFactory.InitializationOptions.builder(ctx.applicationContext)
+                .setFieldTrials("WebRTC-Audio-NetEqDelayManagerConfig/quantile:0.85,forget_factor:0.99/")
+                .createInitializationOptions()
         )
         val eglBase = EglBase.create()
         egl = eglBase
@@ -260,10 +265,10 @@ class StreamClient(
         sendText(dc, message("/streaming/characteristics/touchinputenabledchanged", JSONObject().put("touchInputEnabled", false)))
         sendText(dc, message("/streaming/characteristics/clientdevicecapabilities", JSONObject()))
         sendText(dc, message("/streaming/characteristics/dimensionschanged",
-            JSONObject().put("horizontal", 1920).put("vertical", 1080)
-                .put("preferredWidth", 1920).put("preferredHeight", 1080)
+            JSONObject().put("horizontal", 320).put("vertical", 180)
+                .put("preferredWidth", 320).put("preferredHeight", 180)
                 .put("safeAreaLeft", 0).put("safeAreaTop", 0)
-                .put("safeAreaRight", 1920).put("safeAreaBottom", 1080)
+                .put("safeAreaRight", 320).put("safeAreaBottom", 180)
                 .put("supportsCustomResolution", true)))
         log("Configuração do cliente enviada")
     }
@@ -309,6 +314,85 @@ class StreamClient(
                 while (!stopped) {
                     sendNeutralGamepad(input)
                     Thread.sleep(16)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.also { it.isDaemon = true; it.start() }
+    }
+
+    private fun sendNeutralGamepad(input: DataChannel) {
+        // tipo 2 (gamepad): cabeçalho(14) + contagem(1) + 1 quadro(23)
+        val bb = inputPacket(38, 2, seq.incrementAndGet())
+        bb.put(14, 1)      // 1 quadro
+        bb.put(15, 0)      // gamepad index 0
+        // botões, eixos e gatilhos ficam em zero (bytes 16..29)
+        bb.putInt(30, 1)   // physicality (little-endian)
+        bb.put(37, 1)      // virtual physicality (big-endian) = 1
+        if (input.state() == DataChannel.State.OPEN) sendBin(input, bb)
+    }
+
+    // ---------- observer ----------
+    private val observer = object : PeerConnection.Observer {
+        override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
+            log("ICE: $s")
+            if (s == PeerConnection.IceConnectionState.CONNECTED || s == PeerConnection.IceConnectionState.COMPLETED) connected.countDown()
+        }
+        override fun onIceConnectionReceivingChange(b: Boolean) {}
+        override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {
+            if (s == PeerConnection.IceGatheringState.COMPLETE) gatherDone.countDown()
+        }
+        override fun onIceCandidate(c: IceCandidate) { localCandidates.add(c) }
+        override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
+        override fun onAddStream(s: MediaStream?) {}
+        override fun onRemoveStream(s: MediaStream?) {}
+        override fun onDataChannel(dc: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onTrack(t: RtpTransceiver) {
+            val track = t.receiver.track()
+            log("Trilha recebida: ${track?.kind()}")
+            if (track is VideoTrack) track.setEnabled(false) // não queremos imagem
+        }
+        override fun onConnectionChange(s: PeerConnection.PeerConnectionState?) {
+            log("Conexão: $s")
+            if (!stopped) when (s) {
+                PeerConnection.PeerConnectionState.CONNECTED -> onState?.invoke("connected")
+                PeerConnection.PeerConnectionState.DISCONNECTED -> onState?.invoke("unstable")
+                PeerConnection.PeerConnectionState.FAILED -> onState?.invoke("ended")
+                else -> {}
+            }
+        }
+    }
+
+    private fun startStats() {
+        statsThread = Thread {
+            try {
+                while (!stopped) {
+                    Thread.sleep(4000)
+                    pc?.getStats(RTCStatsCollectorCallback { report ->
+                        for (s in report.statsMap.values) {
+                            if (s.type != "inbound-rtp") continue
+                            val kind = (s.members["kind"] ?: s.members["mediaType"]).toString()
+                            if (kind == "audio") {
+                                val jd = s.members["jitterBufferDelay"]?.toString()?.toDoubleOrNull()
+                                val je = s.members["jitterBufferEmittedCount"]?.toString()?.toDoubleOrNull()
+                                var inst = -1
+                                if (jd != null && je != null && je > lastJe) {
+                                    inst = ((jd - lastJd) / (je - lastJe) * 1000).toInt()
+                                    lastJd = jd
+                                    lastJe = je
+                                }
+                                val jit = ((s.members["jitter"]?.toString()?.toDoubleOrNull() ?: 0.0) * 1000).toInt()
+                                log("áudio: buffer=${inst}ms jitter=${jit}ms perdidos=${s.members["packetsLost"]}")
+                                if (inst >= 0) onLatency?.invoke(inst)
+                            } else if (kind == "video") {
+                                val bytes = s.members["bytesReceived"]?.toString()?.toDoubleOrNull() ?: 0.0
+                                val kbps = ((bytes - lastVideoBytes) * 8 / 4 / 1000).toInt()
+                                lastVideoBytes = bytes
+                                log("vídeo: $kbps kbps")
+                            }
+                        }
+                    })
                 }
             } catch (_: InterruptedException) {
             }
