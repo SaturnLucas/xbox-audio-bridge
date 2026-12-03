@@ -240,7 +240,7 @@ class StreamClient(
                     )
                     val reason = try { JSONObject(j.optString("content")).optString("reason") } catch (_: Exception) { "" }
                     log("O Xbox encerrou a sessão: $reason")
-                    if (!stopped) onEnded("O Xbox encerrou a sessão ($reason)")
+                    if (!stopped) onState?.invoke("ended")
                 }
             }
         }
