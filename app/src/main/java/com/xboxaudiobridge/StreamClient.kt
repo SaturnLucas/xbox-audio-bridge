@@ -30,6 +30,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 /** Sessão WebRTC com o Xbox: recebe o áudio (o vídeo é ignorado) e toca no celular. */
+private const val VIDEO_MAX_KBPS = 400
+
 class StreamClient(
     private val ctx: Context,
     private val xhome: XHome,
@@ -106,12 +108,17 @@ class StreamClient(
         channels.add(makeChannel("chat", "chatV1"))
 
         val offer = createOffer(p)
-        setLocal(p, offer)
-        log("Oferta SDP criada, enviando...")
-        xhome.sendOffer(id, offer.description)
+        // limita a banda do vídeo (que não usamos) e pede áudio estéreo, como o cliente de referência
+        val sdp = setBitrate(offer.description, "video", VIDEO_MAX_KBPS)
+            .replace("useinbandfec=1", "useinbandfec=1; stereo=1")
+        val tuned = SessionDescription(SessionDescription.Type.OFFER, sdp)
+        setLocal(p, tuned)
+        log("Oferta SDP criada (vídeo limitado a ${VIDEO_MAX_KBPS} kbps), enviando...")
+        xhome.sendOffer(id, tuned.description)
         val answer = xhome.getAnswerSdp(id)
         setRemote(p, SessionDescription(SessionDescription.Type.ANSWER, answer))
         log("Resposta do Xbox recebida")
+        log("SDP do Xbox: " + answer.lines().map { it.trim() }.filter { it.startsWith("m=") || it.startsWith("b=") }.joinToString(" | "))
 
         gatherDone.await(6, TimeUnit.SECONDS)
         val arr = JSONArray()
@@ -149,6 +156,17 @@ class StreamClient(
     }
 
     // ---------- SDP síncrono ----------
+    /** Põe "b=AS:kbps" na seção de mídia indicada (limita a banda que o Xbox manda). */
+    private fun setBitrate(sdp: String, media: String, kbps: Int): String {
+        val lines = sdp.split("\r\n").toMutableList()
+        val idx = lines.indexOfFirst { it.startsWith("m=$media") }
+        if (idx < 0) return sdp
+        var i = idx + 1
+        while (i < lines.size && (lines[i].startsWith("i=") || lines[i].startsWith("c="))) i++
+        if (i < lines.size && lines[i].startsWith("b=")) lines[i] = "b=AS:$kbps" else lines.add(i, "b=AS:$kbps")
+        return lines.joinToString("\r\n")
+    }
+
     private fun createOffer(p: PeerConnection): SessionDescription {
         var result: SessionDescription? = null
         var err: String? = null
